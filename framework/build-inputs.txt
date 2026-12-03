@@ -1,0 +1,10 @@
+OpenSSL version: 3.5.9
+OpenSSL archive: https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz
+OpenSSL archive SHA-256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+OpenSSL signing key: B146647E45A7B33947AB226B2A2C87D161692D40
+Xcode: Xcode 27.2 Build version 27B52
+Configure options: no-shared no-module no-engine no-dso no-deprecated no-legacy no-apps no-docs no-tests no-ui-console no-autoload-config no-ec2m no-filenames no-posix-io --with-rand-seed=getrandom --prefix=/nonexistent --openssldir=/nonexistent
+Slices: ios-arm64, ios-arm64-simulator, macos-arm64
+Minimum versions: iOS 15.0, macOS 12.0
+Signature: none
+XCFramework zip SHA-256: fdfa4d1e99e67de9f8ea1609872c2f87dd89b60bbe927afa18e2a7fb7d1df487

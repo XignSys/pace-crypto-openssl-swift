@@ -1,0 +1,478 @@
+#!/bin/sh
+# Builds libcrypto of OpenSSL from its source archive into the zipped XCFramework PACECryptoOpenSSLCore: arm64 only,
+# for iOS devices, the iOS simulator and macOS. The framework exports the functions of framework/functions.txt under
+# the prefix xs_pace_openssl_ and hides everything else.
+#
+# Usage: scripts/build-framework
+#
+# Environment:
+#   BUILD_DIR           the build directory, default .build/framework
+#   OUTPUT_DIR          where the zip and the recorded inputs go, default framework
+#   CODESIGN_IDENTITY   signs the frameworks and the XCFramework with this identity; "-" is an ad hoc signature.
+#                       Without it the frameworks stay unsigned.
+#
+# Needs Xcode as the active developer directory, Perl, make, curl and gpg. The archive is used only if its SHA-256
+# equals the pinned value and its PGP signature was made by the pinned key.
+#
+# The steps, in the order of the calls at the end of this file:
+#   1. fetch_and_verify_archive   downloads the OpenSSL source archive and accepts it only with the pinned SHA-256
+#                                 and a valid signature of the pinned key
+#   2. (inline)                   unpacks the archive and compares its licence file with the one shipped here
+#   3. generate_symbol_files      writes the files that follow from framework/functions.txt: the header that renames
+#                                 the functions, the linker's alias list and export list, the umbrella header and
+#                                 the module map
+#   4. build_slice (three times)  per platform: configures and compiles OpenSSL into a static libcrypto.a, links it
+#                                 into a dynamic library that exports only the prefixed names, and builds the
+#                                 framework bundle around it (headers, module map, Info.plist, privacy manifest,
+#                                 licence)
+#   5. assemble                   signs the frameworks if asked to, joins them into one XCFramework, zips it and
+#                                 records the inputs of the build and the SHA-256 of the zip
+#
+# What the result is for an application: the application embeds the framework; Swift code imports the module
+# PACECryptoOpenSSLCore and calls, for example, xs_pace_openssl_EVP_Digest. No OpenSSL name is visible outside the
+# framework, so a second copy of OpenSSL or BoringSSL in the same application does not interfere with it.
+
+# -e: stop at the first command that fails. -u: using a variable that is not set is an error.
+set -eu
+
+# Every relative path below is relative to the root of the repository, wherever the script is called from.
+cd "$(dirname "$0")/.."
+root="$(pwd)"
+
+# Settings -----------------------------------------------------------------------------------------------------------
+
+# The OpenSSL release to build. An update changes the version and the SHA-256 of its archive; the fingerprint changes
+# only if OpenSSL signs its releases with another key.
+openssl_version="3.5.9"
+archive_name="openssl-$openssl_version.tar.gz"
+archive_url="https://github.com/openssl/openssl/releases/download/openssl-$openssl_version/$archive_name"
+archive_sha256="603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"
+# The file with OpenSSL's public keys, and the fingerprint of the primary key that must have signed the archive.
+keys_url="https://openssl-library.org/source/pubkeys.asc"
+signing_key_fingerprint="B146647E45A7B33947AB226B2A2C87D161692D40"
+
+# The framework. Its name is also the name of the module that Swift imports, and the last part of the bundle
+# identifier. Every exported function gets the prefix. The minimum system versions go into the compiler's target and
+# into each Info.plist.
+framework_name="PACECryptoOpenSSLCore"
+bundle_identifier="com.xignsys.$framework_name"
+symbol_prefix="xs_pace_openssl_"
+minimum_ios="15.0"
+minimum_macos="12.0"
+
+# Only what libcrypto needs for elliptic curves over prime fields, AES, CMAC and hashes: no shared library, modules,
+# applications or configuration file. --with-rand-seed=getrandom and no-posix-io also keep two system calls out that
+# Apple's privacy manifest would have to declare.
+#
+# The options one by one (OpenSSL describes them in INSTALL.md of its source archive):
+#   no-shared                      only the static library libcrypto.a; the dynamic library is linked in build_slice
+#   no-module, no-engine, no-dso   nothing that loads code at run time: no loadable engines, no support for engines,
+#                                  no support for loading shared objects
+#   no-deprecated                  no deprecated function is declared or built, so using one fails the build
+#   no-legacy                      no legacy provider with its outdated algorithms
+#   no-apps, no-docs, no-tests     no openssl command line program, no manual pages, no test programs
+#   no-ui-console                  no prompts on a console
+#   no-autoload-config             no configuration file is loaded when the library starts
+#   no-ec2m                        no elliptic curves over binary fields
+#   no-filenames                   no source file names and line numbers in the binary; they would contain the
+#                                  paths of this build
+#   no-posix-io                    no POSIX file input and output
+#   --with-rand-seed=getrandom     the random number generator is seeded through the system's call for random bytes
+#                                  and through nothing else
+#   --prefix, --openssldir         the directories OpenSSL would be installed to and would read its configuration
+#                                  and certificates from; they do not exist, so nothing is ever read from them
+# Everything else is OpenSSL's default; in particular its assembly implementations stay on.
+configure_options="no-shared no-module no-engine no-dso no-deprecated no-legacy no-apps no-docs no-tests
+    no-ui-console no-autoload-config no-ec2m no-filenames no-posix-io --with-rand-seed=getrandom
+    --prefix=/nonexistent --openssldir=/nonexistent"
+
+# The OpenSSL headers the umbrella header includes, as openssl/<name>.h. The headers that these include themselves
+# are found in build_slice; they need no entry here.
+umbrella_headers="ec bn evp params crypto err opensslv obj_mac"
+
+# The directories. Everything is built in $work, which can be deleted at any time. The downloaded archive is kept in
+# $download, so that a second build does not download it again. Only the content of $output is meant to be
+# committed. $jobs is the number of compilers that make runs in parallel: one per processor core.
+work="$root/${BUILD_DIR:-.build/framework}"
+output="${OUTPUT_DIR:-framework}"
+download="$root/.build/openssl-download"
+jobs="$(sysctl -n hw.ncpu)"
+
+# The result must not depend on the environment of the build. The date only feeds a string that is removed at link
+# time, but it keeps the objects comparable.
+#   unset ...           the variables from which OpenSSL's Configure and make would take a compiler, flags or tools
+#   LC_ALL=C            the same sort order and the same messages on every machine
+#   ZERO_AR_DATE        the archive tool writes no time stamps into libcrypto.a
+#   SOURCE_DATE_EPOCH   the build date that OpenSSL compiles in: a fixed one instead of the current time
+unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS AR RANLIB CROSS_COMPILE CROSS_TOP CROSS_SDK HASHBANGPERL PERL || true
+export LC_ALL=C
+export ZERO_AR_DATE=1
+export SOURCE_DATE_EPOCH=1790640000
+
+# Helpers ------------------------------------------------------------------------------------------------------------
+
+# Prints an error message and ends the script.
+fail() {
+    echo "error: $1" >&2
+    exit 1
+}
+
+# Stop before anything is downloaded or built if a tool is missing. The xcodebuild command also exists when only the
+# command line tools are installed, but then it fails: the SDKs for iOS come with the full Xcode only.
+for tool in xcodebuild perl make curl gpg shasum ditto; do
+    command -v "$tool" >/dev/null 2>&1 || fail "$tool is not available"
+done
+xcodebuild -version >/dev/null 2>&1 || fail "the build needs Xcode as the active developer directory"
+
+# Prints the SHA-256 of a file as hexadecimal digits. shasum prints the file name after them; cut removes it.
+sha256() {
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+}
+
+# The archive, its checksum and its signature ------------------------------------------------------------------------
+
+# Downloads the archive, its signature and OpenSSL's public keys, and ends the script unless the archive has the
+# pinned SHA-256 and a valid signature of the pinned key.
+#
+# The two checks are independent. The SHA-256 pins the exact bytes of this version. The signature shows that these
+# bytes come from OpenSSL. The keys and the signature are downloaded like the archive, so the trust lies in the two
+# pinned values of this script and not in the download.
+fetch_and_verify_archive() {
+    mkdir -p "$download"
+    archive="$download/$archive_name"
+
+    # Download only if there is no copy with the right SHA-256 yet. The options of curl: --fail turns an HTTP error
+    # into a failure, --location follows redirects, --proto '=https' allows HTTPS only, also after a redirect.
+    if [ ! -f "$archive" ] || [ "$(sha256 "$archive")" != "$archive_sha256" ]; then
+        echo "== downloading $archive_name"
+        curl --fail --silent --show-error --location --proto '=https' --output "$archive" "$archive_url"
+    fi
+    # The first check. It also covers a copy that was already there.
+    [ "$(sha256 "$archive")" = "$archive_sha256" ] || fail "the SHA-256 of $archive_name is not the pinned value"
+
+    # The detached signature of the archive, and the file with OpenSSL's public keys.
+    curl --fail --silent --show-error --location --proto '=https' --output "$archive.asc" "$archive_url.asc"
+    curl --fail --silent --show-error --location --proto '=https' --output "$download/pubkeys.asc" "$keys_url"
+
+    # A key ring of its own, created anew for every build and readable by the user only: the user's own keys and
+    # trust settings are neither used nor changed.
+    gnupg_home="$download/gnupg"
+    rm -rf "$gnupg_home"
+    mkdir -m 700 "$gnupg_home"
+    # gpg reports a failure if the path of its agent's socket is too long, although the keys are imported; the
+    # signature check below decides.
+    gpg --homedir "$gnupg_home" --batch --quiet --import "$download/pubkeys.asc" 2>/dev/null || true
+    # The second check. With --status-fd 1 gpg prints lines made for programs. A valid signature gives a line
+    # "[GNUPG:] VALIDSIG ..."; a wrong or missing signature gives none, so that $signer stays empty and the comparison
+    # with the pinned fingerprint fails.
+    status="$(gpg --homedir "$gnupg_home" --batch --status-fd 1 --verify "$archive.asc" "$archive" 2>/dev/null || true)"
+    # The last field of VALIDSIG is the fingerprint of the primary key.
+    signer="$(echo "$status" | sed -n 's/^\[GNUPG:\] VALIDSIG .* \([0-9A-F]\{40\}\)$/\1/p')"
+    [ "$signer" = "$signing_key_fingerprint" ] || fail "$archive_name is not signed by the pinned key"
+    echo "== $archive_name: SHA-256 and signature verified"
+}
+
+# Names generated from the function list -----------------------------------------------------------------------------
+
+# Writes into $generated the files that follow from the function list. They are the same for all three slices.
+#   PACECryptoOpenSSLCorePrefix.h   one line "#define <function> xs_pace_openssl_<function>" per function. It is
+#                                   included before OpenSSL's headers, so every declaration in them, and every call,
+#                                   uses the prefixed name. This is why Swift sees the prefixed names only.
+#   aliases.txt                     for the linker: one line "_<function> _xs_pace_openssl_<function>" per function,
+#                                   which gives the function a second name. (The name of a C function in a binary
+#                                   starts with an underscore.)
+#   exports.txt                     for the linker: the prefixed names, the only names the library exports
+#   PACECryptoOpenSSLCore.h         the umbrella header: the prefix header first, then the OpenSSL headers
+#   module.modulemap                declares the framework as a module that consists of the umbrella header
+generate_symbol_files() {
+    generated="$work/generated"
+    rm -rf "$generated"
+    mkdir -p "$generated"
+
+    # The function list without its comments and empty lines: one function name per line.
+    functions="$(grep -v -e '^#' -e '^$' framework/functions.txt)"
+    prefix_header="$generated/${framework_name}Prefix.h"
+
+    # The prefix header, with an include guard.
+    {
+        echo "/* Generated: the OpenSSL functions this framework exports, under its prefix. */"
+        echo "#ifndef XS_PACE_OPENSSL_PREFIX_H"
+        echo "#define XS_PACE_OPENSSL_PREFIX_H"
+        for function in $functions; do
+            echo "#define $function $symbol_prefix$function"
+        done
+        echo "#endif"
+    } >"$prefix_header"
+
+    # The two lists for the linker. ": >file" creates the file empty; the loop appends one line per function.
+    : >"$generated/aliases.txt"
+    : >"$generated/exports.txt"
+    for function in $functions; do
+        echo "_$function _$symbol_prefix$function" >>"$generated/aliases.txt"
+        echo "_$symbol_prefix$function" >>"$generated/exports.txt"
+    done
+
+    # The umbrella header. The includes name the framework, as they must inside a framework.
+    {
+        echo "/* Generated: the prefix must come before the OpenSSL headers. */"
+        echo "#include <$framework_name/${framework_name}Prefix.h>"
+        for header in $umbrella_headers; do
+            echo "#include <$framework_name/openssl/$header.h>"
+        done
+    } >"$generated/$framework_name.h"
+
+    # The module map. "framework module": the headers are looked up inside the framework. "export *": whoever
+    # imports the module also gets what its headers include.
+    cat >"$generated/module.modulemap" <<MODULEMAP
+framework module $framework_name {
+    umbrella header "$framework_name.h"
+    export *
+}
+MODULEMAP
+}
+
+# One slice ----------------------------------------------------------------------------------------------------------
+
+# Builds the framework for one platform, in $work/<slice>: compiles OpenSSL, links the dynamic library, and puts the
+# bundle together.
+#
+# Arguments:
+#   1 slice             the name of the directory; "macosx" also selects the bundle layout of macOS
+#   2 SDK               the Xcode SDK to compile and link against: iphoneos, iphonesimulator or macosx
+#   3 OpenSSL target    the name of the platform for OpenSSL's Configure
+#   4 deployment flag   the compiler flag with the minimum system version, passed on by Configure
+#   5 target triple     architecture, system and minimum version for linking the dynamic library
+#   6 platform          the value of CFBundleSupportedPlatforms in Info.plist
+build_slice() {
+    slice="$1"
+    sdk="$2"
+    openssl_target="$3"
+    deployment_flag="$4"
+    triple="$5"
+    platform="$6"
+
+    echo "== building $slice"
+    slice_dir="$work/$slice"
+    build="$slice_dir/build"
+    rm -rf "$slice_dir"
+    mkdir -p "$build"
+    sdk_path="$(xcrun --sdk "$sdk" --show-sdk-path)"
+
+    # Compile OpenSSL, in a directory of its own outside the source tree, so that the three slices share one unpacked
+    # source. The parentheses run the commands in a subshell, which keeps SDKROOT and the changed directory local to
+    # this step.
+    #   Configure              writes the Makefile for the target, with the options above
+    #   make build_generated   generates the files that every compilation needs first, mostly headers
+    #   make libcrypto.a       compiles libcrypto and nothing else; libssl and the programs are never built
+    # All output goes to build.log; if a command fails, the last lines of the log are printed.
+    (
+        export SDKROOT="$sdk_path"
+        # The commands are chained because "set -e" has no effect inside the left side of "||".
+        # shellcheck disable=SC2086 # the options are separate words
+        cd "$build" &&
+            perl "$work/source/openssl-$openssl_version/Configure" "$openssl_target" $configure_options "$deployment_flag" &&
+            make -j "$jobs" build_generated &&
+            make -j "$jobs" libcrypto.a
+    ) >"$slice_dir/build.log" 2>&1 || {
+        tail -n 40 "$slice_dir/build.log" >&2
+        fail "the OpenSSL build for $slice failed, see $slice_dir/build.log"
+    }
+
+    # The layout of the bundle. A framework for macOS is versioned: its content is in Versions/A, and symbolic links
+    # at the top level point to it (they are created further down). On iOS everything is directly in the framework's
+    # directory. The install name is the path under which an application looks for the library at run time; @rpath
+    # stands for the application's own search paths, usually its Frameworks directory.
+    framework="$slice_dir/$framework_name.framework"
+    case "$slice" in
+        macosx)
+            content="$framework/Versions/A"
+            resources="$content/Resources"
+            install_name="@rpath/$framework_name.framework/Versions/A/$framework_name"
+            ;;
+        *)
+            content="$framework"
+            resources="$content"
+            install_name="@rpath/$framework_name.framework/$framework_name"
+            ;;
+    esac
+    mkdir -p "$content/Headers/openssl" "$content/Modules" "$resources"
+
+    # Link the dynamic library. No source file is compiled here: the library consists of libcrypto.a, and the options
+    # decide what is visible from outside.
+    #   -dynamiclib               a dynamic library, not a program
+    #   -target, -isysroot        architecture, system and minimum version, and the SDK
+    #   -install_name             see above
+    #   -current_version, -compatibility_version
+    #                             the OpenSSL version, recorded in the library
+    #   -force_load               takes every object file of libcrypto.a; without it the linker would take none,
+    #                             because nothing refers to them
+    #   -alias_list               gives each function of the list its prefixed second name
+    #   -exported_symbols_list    exports the prefixed names and nothing else; every other name becomes local to
+    #                             the library
+    #   -dead_strip               removes the code and data that no exported function can reach
+    #   -x                        leaves the local names out of the symbol table
+    xcrun --sdk "$sdk" clang -dynamiclib -target "$triple" -isysroot "$sdk_path" \
+        -install_name "$install_name" \
+        -current_version "$openssl_version" -compatibility_version "$openssl_version" \
+        -Wl,-force_load,"$build/libcrypto.a" \
+        -Wl,-alias_list,"$generated/aliases.txt" \
+        -Wl,-exported_symbols_list,"$generated/exports.txt" \
+        -Wl,-dead_strip -Wl,-x \
+        -o "$content/$framework_name"
+
+    # The headers of the source, then the ones the configuration generated. A framework resolves includes through its
+    # own name, so the include lines of these copies name the framework; nothing else in them changes.
+    # In commands: copy both sets of headers, then let sed replace "<openssl/" with "<PACECryptoOpenSSLCore/openssl/"
+    # in each of them (written to a second file and renamed, because sed cannot change a file in place portably).
+    cp "$work/source/openssl-$openssl_version"/include/openssl/*.h "$content/Headers/openssl/"
+    cp "$build"/include/openssl/*.h "$content/Headers/openssl/"
+    for header in "$content"/Headers/openssl/*.h; do
+        sed "s|<openssl/|<$framework_name/openssl/|g" "$header" >"$header.rewritten"
+        mv "$header.rewritten" "$header"
+    done
+    # The generated umbrella and prefix headers and the module map, then the two files that every copy of the
+    # framework must carry: the privacy manifest and OpenSSL's licence.
+    cp "$generated/$framework_name.h" "$generated/${framework_name}Prefix.h" "$content/Headers/"
+    cp "$generated/module.modulemap" "$content/Modules/"
+    cp framework/PrivacyInfo.xcprivacy "$resources/"
+    cp LICENSE-OpenSSL.txt "$resources/"
+
+    # Info.plist, written key by key: the name and identifier of the bundle, its type (FMWK, a framework), the
+    # OpenSSL version as its version, the platform, and below the minimum system version, whose key differs between
+    # macOS (LSMinimumSystemVersion) and the other platforms (MinimumOSVersion).
+    plist="$resources/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string en" \
+        -c "Add :CFBundleExecutable string $framework_name" \
+        -c "Add :CFBundleIdentifier string $bundle_identifier" \
+        -c "Add :CFBundleInfoDictionaryVersion string 6.0" \
+        -c "Add :CFBundleName string $framework_name" \
+        -c "Add :CFBundlePackageType string FMWK" \
+        -c "Add :CFBundleShortVersionString string $openssl_version" \
+        -c "Add :CFBundleVersion string $openssl_version" \
+        -c "Add :CFBundleSupportedPlatforms array" \
+        -c "Add :CFBundleSupportedPlatforms:0 string $platform" \
+        "$plist" >/dev/null
+    case "$slice" in
+        macosx)
+            /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $minimum_macos" "$plist" >/dev/null
+            # The symbolic links of the versioned layout: Versions/Current points to A, and each top-level name
+            # points into Versions/Current.
+            ln -s A "$framework/Versions/Current"
+            for item in "$framework_name" Headers Modules Resources; do
+                ln -s "Versions/Current/$item" "$framework/$item"
+            done
+            ;;
+        *)
+            /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string $minimum_ios" "$plist" >/dev/null
+            ;;
+    esac
+
+    # A module's umbrella header must reach every header of the framework, so only the headers it reaches are kept.
+    # clang -M prints every file that the umbrella header includes, directly or through another header. The pipeline
+    # puts one path on each line, keeps the paths in Headers/openssl and reduces them to sorted file names. The loop
+    # after it deletes every header that is not in that list.
+    used_headers="$(
+        xcrun --sdk "$sdk" clang -target "$triple" -isysroot "$sdk_path" -F "$slice_dir" -M -x c \
+            "$content/Headers/$framework_name.h" |
+            tr ' \\' '\n\n' | grep "/Headers/openssl/" | sed 's|.*/||' | LC_ALL=C sort -u
+    )"
+    [ -n "$used_headers" ] || fail "no OpenSSL header found for $slice"
+    for header in "$content"/Headers/openssl/*.h; do
+        echo "$used_headers" | grep -qx "$(basename "$header")" || rm "$header"
+    done
+}
+
+# The XCFramework ----------------------------------------------------------------------------------------------------
+
+# Signs one bundle (a framework or the XCFramework) with $CODESIGN_IDENTITY. An ad hoc signature ("-") has no
+# certificate; a real identity also gets a secure time stamp, which needs a connection to Apple's time stamp server.
+sign() {
+    if [ "$CODESIGN_IDENTITY" = "-" ]; then
+        codesign --force --sign - "$1"
+    else
+        codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$1"
+    fi
+}
+
+# Joins the three frameworks into the XCFramework, zips it into $output and writes build-inputs.txt next to the zip.
+assemble() {
+    echo "== assembling the XCFramework"
+    xcframework="$work/$framework_name.xcframework"
+    rm -rf "$xcframework"
+
+    # Collect "-framework <path>" for each slice. A framework is signed before it goes into the XCFramework: the
+    # signature of the XCFramework covers its content, so signing a framework afterwards would invalidate it.
+    arguments=""
+    for slice in iphoneos iphonesimulator macosx; do
+        framework="$work/$slice/$framework_name.framework"
+        if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+            sign "$framework"
+        fi
+        arguments="$arguments -framework $framework"
+    done
+    # xcodebuild copies each framework into a directory named after its platform (ios-arm64, ios-arm64-simulator,
+    # macos-arm64), which it reads from the binary, and writes the Info.plist that lists the slices.
+    # shellcheck disable=SC2086 # the arguments are separate words
+    xcodebuild -create-xcframework $arguments -output "$xcframework" >/dev/null
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+        sign "$xcframework"
+    fi
+
+    # The zip. ditto keeps the symbolic links of the macOS framework; --keepParent puts the XCFramework's directory
+    # itself into the zip, --sequesterRsrc keeps extended attributes apart from the files. The zip is written under
+    # another name and then renamed, so that an interrupted run leaves no incomplete zip behind.
+    mkdir -p "$output"
+    zip="$output/$framework_name.xcframework.zip"
+    rm -f "$zip"
+    (cd "$work" && ditto -c -k --sequesterRsrc --keepParent "$framework_name.xcframework" "$root/$zip.tmp")
+    mv "$zip.tmp" "$zip"
+
+    # What the zip was built from, for whoever wants to review or repeat the build, and the SHA-256 of the zip.
+    {
+        echo "OpenSSL version: $openssl_version"
+        echo "OpenSSL archive: $archive_url"
+        echo "OpenSSL archive SHA-256: $archive_sha256"
+        echo "OpenSSL signing key: $signing_key_fingerprint"
+        echo "Xcode: $(xcodebuild -version | tr '\n' ' ' | sed 's/ *$//')"
+        echo "Configure options:" $configure_options
+        echo "Slices: ios-arm64, ios-arm64-simulator, macos-arm64"
+        echo "Minimum versions: iOS $minimum_ios, macOS $minimum_macos"
+        echo "Signature: ${CODESIGN_IDENTITY:-none}"
+        echo "XCFramework zip SHA-256: $(sha256 "$zip")"
+    } >"$output/build-inputs.txt"
+    echo "== $zip"
+    cat "$output/build-inputs.txt"
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+
+# The build itself: the steps of the list at the top of this file.
+
+# Before step 1: the licence file that goes into every framework must be in the repository.
+[ -f LICENSE-OpenSSL.txt ] || fail "LICENSE-OpenSSL.txt is missing"
+
+# Step 1: the archive, checked.
+fetch_and_verify_archive
+
+# Step 2: unpack it into an empty directory, and make sure that the licence file in the repository is exactly the one
+# of this OpenSSL version (cmp compares the two files byte by byte).
+rm -rf "$work/source"
+mkdir -p "$work/source"
+tar -xzf "$download/$archive_name" -C "$work/source"
+cmp -s "$work/source/openssl-$openssl_version/LICENSE.txt" LICENSE-OpenSSL.txt ||
+    fail "LICENSE-OpenSSL.txt is not the licence file of OpenSSL $openssl_version"
+
+# Step 3: the header and the linker lists from the function list.
+generate_symbol_files
+
+# Step 4: one framework per platform. iOS devices and the iOS simulator are different platforms although both are
+# arm64, so each needs its own build.
+build_slice iphoneos iphoneos ios64-xcrun "-mios-version-min=$minimum_ios" \
+    "arm64-apple-ios$minimum_ios" iPhoneOS
+build_slice iphonesimulator iphonesimulator iossimulator-arm64-xcrun "-mios-simulator-version-min=$minimum_ios" \
+    "arm64-apple-ios$minimum_ios-simulator" iPhoneSimulator
+build_slice macosx macosx darwin64-arm64 "-mmacosx-version-min=$minimum_macos" \
+    "arm64-apple-macos$minimum_macos" MacOSX
+
+# Step 5: the XCFramework, its zip and the record of the build.
+assemble

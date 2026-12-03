@@ -1,0 +1,24 @@
+{
+  "originHash" : "ab903617be4771f456dd90e48468897bacca0f00a9999c367ece545c49698092",
+  "pins" : [
+    {
+      "identity" : "pace-crypto-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/XignSys/pace-crypto-swift.git",
+      "state" : {
+        "revision" : "6a91efb2608195e961d3e9dc699ec0f083c63128",
+        "version" : "1.0.0"
+      }
+    },
+    {
+      "identity" : "swiftlintplugins",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SimplyDanny/SwiftLintPlugins.git",
+      "state" : {
+        "revision" : "ef7d692fc6706e8f5628e26bcafaefa445c58a97",
+        "version" : "0.65.1"
+      }
+    }
+  ],
+  "version" : 3
+}

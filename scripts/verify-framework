@@ -1,0 +1,359 @@
+#!/bin/sh
+# Checks the XCFramework that scripts/build-framework produced and reports each check.
+#
+# Usage: scripts/verify-framework [reproducible]
+#   reproducible   also builds everything a second time in another directory and compares the binaries
+#
+# Environment: BUILD_DIR, as for scripts/build-framework.
+#
+# The checks read the XCFramework in the build directory, not the zip, and use the source and the static library of
+# that build, so scripts/build-framework must have run before. The checks, in this order:
+#   1. per slice (check_slice)   the binary: architecture, platform, minimum version, exactly the expected exports,
+#                                the imports that need a declared reason, no paths of the build machine. The bundle:
+#                                a valid Info.plist and privacy manifest, the declared reason, the licence file, and
+#                                that it can be signed
+#   2. the module in Swift       a Swift file that calls a prefixed function compiles; one that uses an OpenSSL name
+#                                does not
+#   3. two copies of OpenSSL     a program that links the framework and a second, static OpenSSL: every listed
+#                                function is declared and none is deprecated, both copies compute a correct SHA-256,
+#                                and each name leads to its own copy
+#   4. reproducible (optional)   a second complete build gives the same binaries, byte for byte
+#
+# Every check prints "ok" or "FAILED" with what was found. The script goes on after a failed check, so that one run
+# reports all of them, and ends with an error if any check failed.
+
+# -e: stop at the first command that fails. -u: using a variable that is not set is an error.
+set -eu
+
+# Every relative path below is relative to the root of the repository, wherever the script is called from.
+cd "$(dirname "$0")/.."
+root="$(pwd)"
+
+# The same names and directories as in scripts/build-framework. $scratch holds the files that the checks create; it
+# is emptied at every run.
+framework_name="PACECryptoOpenSSLCore"
+symbol_prefix="xs_pace_openssl_"
+work="$root/${BUILD_DIR:-.build/framework}"
+xcframework="$work/$framework_name.xcframework"
+scratch="$work/verify"
+
+# The functions of Apple's required-reason API list that take a C name, and the ones the privacy manifest declares.
+# A binary that imports one of these functions must give a reason for it in its privacy manifest. The framework is
+# expected to import stat and no other; its manifest declares the category that stat belongs to (file time stamps).
+required_reason_functions="stat fstat fstatat lstat getattrlist getattrlistbulk fgetattrlist getattrlistat
+    mach_absolute_time statfs statvfs fstatfs fstatvfs"
+declared_required_reason_functions="stat"
+
+# Reporting -----------------------------------------------------------------------------------------------------------
+
+# The number of failed checks; it decides the exit status at the end.
+failures=0
+
+# Reports a check that passed. Argument: the name of the check.
+pass() {
+    echo "  ok: $1"
+}
+
+# Reports a check that failed and counts it. Argument: the name of the check, with what was found.
+failed() {
+    echo "  FAILED: $1"
+    failures=$((failures + 1))
+}
+
+# Compares two strings. Arguments: the name of the check, the value found, the value expected.
+check() {
+    if [ "$2" = "$3" ]; then pass "$1"; else failed "$1 (found: $2; expected: $3)"; fi
+}
+
+# Preparation ---------------------------------------------------------------------------------------------------------
+
+# Without a build there is nothing to check.
+[ -d "$xcframework" ] || {
+    echo "error: $xcframework does not exist; run scripts/build-framework first" >&2
+    exit 1
+}
+
+rm -rf "$scratch"
+mkdir -p "$scratch"
+# The exports that every slice must have: the function list without its comments and empty lines, each name with an
+# underscore and the prefix in front, sorted. This is the form in which nm prints the names of a binary.
+grep -v -e '^#' -e '^$' framework/functions.txt | sed "s/^/_$symbol_prefix/" | LC_ALL=C sort >"$scratch/expected"
+
+# Prints the path of a slice's binary. The framework for macOS is versioned, so its files are in Versions/A.
+binary_of() {
+    case "$1" in
+        macos-arm64) echo "$xcframework/$1/$framework_name.framework/Versions/A/$framework_name" ;;
+        *) echo "$xcframework/$1/$framework_name.framework/$framework_name" ;;
+    esac
+}
+
+# Prints the directory with a slice's Info.plist, privacy manifest and licence file.
+resources_of() {
+    case "$1" in
+        macos-arm64) echo "$xcframework/$1/$framework_name.framework/Versions/A/Resources" ;;
+        *) echo "$xcframework/$1/$framework_name.framework" ;;
+    esac
+}
+
+# The checks of one slice --------------------------------------------------------------------------------------------
+
+# Checks the binary and the bundle of one slice.
+# Arguments: slice, platform name of vtool, minimum version
+check_slice() {
+    slice="$1"
+    binary="$(binary_of "$slice")"
+    resources="$(resources_of "$slice")"
+    echo "== $slice"
+
+    # lipo -archs lists the architectures a binary contains: arm64 and no other.
+    check "architectures" "$(xcrun lipo -archs "$binary")" "arm64"
+
+    # vtool -show-build prints what the binary records about its target: the platform and the minimum system version
+    # (minos). awk picks the value from the line that starts with that word.
+    build_version="$(xcrun vtool -show-build "$binary")"
+    check "platform" "$(echo "$build_version" | awk '$1 == "platform" { print $2 }')" "$2"
+    check "minimum version" "$(echo "$build_version" | awk '$1 == "minos" { print $2 }')" "$3"
+
+    # The exports. The options of nm: -g global symbols only, -U no undefined ones, which leaves the symbols that the
+    # binary defines and offers to others, -j the names only. The sorted list must be equal to the expected one: no
+    # function is missing, and there is no OpenSSL name and nothing else in addition.
+    xcrun nm -gUj "$binary" | LC_ALL=C sort >"$scratch/exports"
+    if cmp -s "$scratch/exports" "$scratch/expected"; then
+        pass "exports exactly the $(wc -l <"$scratch/expected" | tr -d ' ') prefixed functions"
+    else
+        failed "exports differ from the function list: $(diff "$scratch/exports" "$scratch/expected" | head -n 5 | tr '\n' ' ')"
+    fi
+
+    # The imports. nm -u lists the undefined symbols, which the binary takes from the system at run time; sed removes
+    # a variant suffix, as in _stat$INODE64. The loop collects each function of Apple's list that is among them, and
+    # the result must be exactly what the privacy manifest declares: no function more and none less.
+    found=""
+    imports="$(xcrun nm -uj "$binary" | sed 's/\$.*$//')"
+    for function in $required_reason_functions; do
+        if echo "$imports" | grep -qx "_$function"; then found="$found $function"; fi
+    done
+    check "required-reason imports" "${found# }" "$declared_required_reason_functions"
+
+    # strings -a prints every readable text in the binary. None may look like a path of the machine that built it:
+    # such a path would differ from build to build and would tell where the build ran.
+    paths="$(strings -a "$binary" | grep -E '/Users/|/private/|/Applications/|/home/|/var/folders/' || true)"
+    check "no build paths in the binary" "$paths" ""
+
+    # plutil -lint checks that a file is a well-formed property list. The two checks after it read from the privacy
+    # manifest the first declared API category and its first reason, and compare them with the ones for stat.
+    if plutil -lint -s "$resources/PrivacyInfo.xcprivacy" && plutil -lint -s "$resources/Info.plist"; then
+        pass "Info.plist and the privacy manifest are valid"
+    else
+        failed "Info.plist or the privacy manifest is invalid"
+    fi
+    check "declared API category" \
+        "$(plutil -extract NSPrivacyAccessedAPITypes.0.NSPrivacyAccessedAPIType raw "$resources/PrivacyInfo.xcprivacy")" \
+        "NSPrivacyAccessedAPICategoryFileTimestamp"
+    check "declared reason" \
+        "$(plutil -extract NSPrivacyAccessedAPITypes.0.NSPrivacyAccessedAPITypeReasons.0 raw "$resources/PrivacyInfo.xcprivacy")" \
+        "C617.1"
+    # The licence file in the bundle must be, byte for byte, the one in the repository, which the build has compared
+    # with the one in the OpenSSL source.
+    if cmp -s "$resources/LICENSE-OpenSSL.txt" LICENSE-OpenSSL.txt; then
+        pass "OpenSSL's licence file is shipped unchanged"
+    else
+        failed "OpenSSL's licence file is missing or changed"
+    fi
+
+    # Signing changes a bundle, so it is tried on a copy. An ad hoc signature (one without a certificate) must
+    # succeed and pass the strict verification. This shows that the bundle is complete and laid out as codesign
+    # expects it; it says nothing about a real signing identity.
+    copy="$scratch/$slice"
+    mkdir -p "$copy"
+    cp -R "$xcframework/$slice/$framework_name.framework" "$copy/"
+    if codesign --force --sign - "$copy/$framework_name.framework" 2>/dev/null &&
+        codesign --verify --strict "$copy/$framework_name.framework" 2>/dev/null; then
+        pass "can be signed (ad hoc test on a copy)"
+    else
+        failed "cannot be signed"
+    fi
+}
+
+# The slices are named as the directories of the XCFramework, the platforms as vtool prints them.
+check_slice ios-arm64 IOS 15.0
+check_slice ios-arm64-simulator IOSSIMULATOR 15.0
+check_slice macos-arm64 MACOS 12.0
+
+# Swift's view of the module ---------------------------------------------------------------------------------------
+
+echo "== the module in Swift"
+
+# Two Swift files of two lines each. visible.swift calls a function under its prefixed name and must compile.
+# hidden.swift uses an OpenSSL name without the prefix and must not compile.
+swift_dir="$scratch/swift"
+mkdir -p "$swift_dir"
+cat >"$swift_dir/visible.swift" <<SWIFT
+import $framework_name
+func clear() { ${symbol_prefix}ERR_clear_error() }
+SWIFT
+cat >"$swift_dir/hidden.swift" <<SWIFT
+import $framework_name
+let digest = EVP_Digest
+SWIFT
+
+# Checks the types of a Swift file against the macOS slice, without producing a program. Warnings are errors, both
+# for the Swift file (-warnings-as-errors, with strict memory safety on) and for the C headers of the module
+# (-Xcc -Werror). -F names the directory in which the compiler finds the framework. The compiler's messages go to
+# typecheck.log. Argument: the Swift file.
+typecheck() {
+    xcrun --sdk macosx swiftc -typecheck -target arm64-apple-macos12.0 -strict-memory-safety -warnings-as-errors \
+        -Xcc -Werror -F "$xcframework/macos-arm64" "$1" 2>"$swift_dir/typecheck.log"
+}
+
+if typecheck "$swift_dir/visible.swift"; then
+    pass "the module compiles with warnings as errors and shows the prefixed functions"
+else
+    failed "the module does not compile: $(grep -m 1 'error:' "$swift_dir/typecheck.log")"
+fi
+# Here the failure is expected ("|| true" keeps the script running). What counts is its reason: the log must say
+# that the name is unknown, not that something else went wrong.
+typecheck "$swift_dir/hidden.swift" || true
+if grep -q "cannot find 'EVP_Digest' in scope" "$swift_dir/typecheck.log"; then
+    pass "the unprefixed name of a function is not visible in Swift"
+else
+    failed "the unprefixed name of a function is visible in Swift"
+fi
+
+# An application with a second copy of OpenSSL ---------------------------------------------------------------------
+
+echo "== an application that links the framework and a second, static copy of OpenSSL"
+
+# The second copy is the libcrypto.a from which the macOS slice was built. It is linked statically into a test
+# program and used under OpenSSL's own names; the framework is used under the prefixed names. The program consists
+# of three C files, which are written here:
+#   framework.c   includes the framework's umbrella header, so the names in it are renamed to the prefixed ones. It
+#                 takes the address of every function of the list, which compiles only if each one is declared and
+#                 none is deprecated, and it computes the SHA-256 of "abc" with the framework.
+#   copy.c        the same computation, but it includes the headers of the OpenSSL source, so it calls the static
+#                 copy.
+#   main.c        checks at run time, and counts what fails:
+#                 - the framework is loaded (dlopen with RTLD_NOLOAD finds a library only if it is loaded already)
+#                 - the prefixed EVP_Digest lies in the framework and the plain EVP_Digest in the program itself
+#                   (dladdr names the file that contains an address)
+#                 - the framework offers no symbol named EVP_Digest (dlsym on the framework finds none)
+#                 - the prefixed name, looked up in the whole process, is the framework's function
+#                 - each copy returns the SHA-256 of "abc" that RFC 6234 gives
+source_dir="$(echo "$work"/source/openssl-*)"
+static_build="$work/macosx/build"
+test_dir="$scratch/two-copies"
+mkdir -p "$test_dir"
+
+# framework.c. The first part is generated: the include, and an array with the address of each listed function. The
+# second part is fixed text.
+{
+    echo "#include <$framework_name/$framework_name.h>"
+    echo "void *framework_functions[] = {"
+    grep -v -e '^#' -e '^$' framework/functions.txt | sed 's/^\(.*\)$/    (void *)\&\1,/'
+    echo "};"
+    cat <<'C'
+void *framework_digest_function(void) { return (void *)&EVP_Digest; }
+int framework_digest(unsigned char *out) {
+    unsigned int length = 0;
+    EVP_MD *digest = EVP_MD_fetch(NULL, "SHA2-256", NULL);
+    int result = digest != NULL && EVP_Digest("abc", 3, out, &length, digest, NULL) == 1 && length == 32;
+    EVP_MD_free(digest);
+    return result;
+}
+C
+} >"$test_dir/framework.c"
+
+# copy.c.
+cat >"$test_dir/copy.c" <<'C'
+#include <openssl/evp.h>
+void *copy_digest_function(void) { return (void *)&EVP_Digest; }
+int copy_digest(unsigned char *out) {
+    unsigned int length = 0;
+    EVP_MD *digest = EVP_MD_fetch(NULL, "SHA2-256", NULL);
+    int result = digest != NULL && EVP_Digest("abc", 3, out, &length, digest, NULL) == 1 && length == 32;
+    EVP_MD_free(digest);
+    return result;
+}
+C
+
+# main.c. Its only argument is the path of the framework's binary.
+cat >"$test_dir/main.c" <<'C'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+void *framework_digest_function(void);
+void *copy_digest_function(void);
+int framework_digest(unsigned char *out);
+int copy_digest(unsigned char *out);
+/* SHA-256 of "abc", RFC 6234. */
+static const unsigned char expected[32] = {
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
+static int image_contains(void *function, const char *name) {
+    Dl_info info;
+    return dladdr(function, &info) != 0 && strstr(info.dli_fname, name) != NULL;
+}
+int main(int argc, char **argv) {
+    unsigned char a[32], b[32];
+    void *framework = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);
+    int failures = 0;
+    (void)argc;
+    if (framework == NULL) { puts("the framework is not loaded"); return 1; }
+    if (!image_contains(framework_digest_function(), "PACECryptoOpenSSLCore")) { puts("prefixed function not in the framework"); failures++; }
+    if (!image_contains(copy_digest_function(), "two-copies")) { puts("unprefixed function not in the application"); failures++; }
+    if (dlsym(framework, "EVP_Digest") != NULL) { puts("the framework exports an OpenSSL name"); failures++; }
+    if (dlsym(RTLD_DEFAULT, "xs_pace_openssl_EVP_Digest") != framework_digest_function()) { puts("prefixed symbol not found"); failures++; }
+    if (!framework_digest(a) || memcmp(a, expected, 32) != 0) { puts("the framework's digest is wrong"); failures++; }
+    if (!copy_digest(b) || memcmp(b, expected, 32) != 0) { puts("the second copy's digest is wrong"); failures++; }
+    return failures == 0 ? 0 : 1;
+}
+C
+
+framework_dir="$xcframework/macos-arm64"
+# Compile framework.c on its own first. This is the check of the function list against the headers: a function that
+# is not declared, or one that is deprecated, is an error through the two -Werror options.
+if clang -arch arm64 -Werror=deprecated-declarations -Werror=implicit-function-declaration \
+    -F "$framework_dir" -c "$test_dir/framework.c" -o "$test_dir/framework.o" 2>"$test_dir/compile.log"; then
+    pass "every listed function is declared and none is deprecated"
+else
+    failed "the function list does not compile against the headers: $(head -n 5 "$test_dir/compile.log")"
+fi
+
+# Then four commands, each of which must succeed: compile copy.c against the headers of the static build, compile
+# main.c, link the three object files with the framework and with libcrypto.a, and run the program. -rpath tells the
+# program where it finds the framework at run time.
+if clang -arch arm64 -I "$static_build/include" -I "$source_dir/include" -c "$test_dir/copy.c" -o "$test_dir/copy.o" &&
+    clang -arch arm64 -c "$test_dir/main.c" -o "$test_dir/main.o" &&
+    clang -arch arm64 -F "$framework_dir" -framework "$framework_name" -Wl,-rpath,"$framework_dir" \
+        "$test_dir/main.o" "$test_dir/framework.o" "$test_dir/copy.o" "$static_build/libcrypto.a" -o "$test_dir/application" &&
+    "$test_dir/application" "$framework_dir/$framework_name.framework/Versions/A/$framework_name"; then
+    pass "both copies work side by side and the framework's OpenSSL names stay hidden"
+else
+    failed "the two copies interfere"
+fi
+
+# Reproducibility ------------------------------------------------------------------------------------------------
+
+# The second build has its own directories for the build and for its output: a path of the build directory inside a
+# binary would then show as a difference, and the zip in framework/ stays untouched. It is built unsigned, so the
+# comparison holds only if the first build is unsigned as well. Compared are the three binaries, by their SHA-256;
+# $second_binary is the path of the same binary in the second XCFramework.
+if [ "${1:-}" = "reproducible" ]; then
+    echo "== a second build in another directory"
+    BUILD_DIR=.build/framework-second OUTPUT_DIR=.build/framework-second-output CODESIGN_IDENTITY="" \
+        scripts/build-framework >/dev/null
+    second="$root/.build/framework-second/$framework_name.xcframework"
+    for slice in ios-arm64 ios-arm64-simulator macos-arm64; do
+        first_binary="$(binary_of "$slice")"
+        second_binary="$second/${first_binary#"$xcframework"/}"
+        check "$slice is identical" "$(shasum -a 256 <"$first_binary")" "$(shasum -a 256 <"$second_binary")"
+    done
+fi
+
+# The result ----------------------------------------------------------------------------------------------------------
+
+echo
+if [ "$failures" -ne 0 ]; then
+    echo "$failures check(s) failed"
+    exit 1
+fi
+echo "all checks passed"

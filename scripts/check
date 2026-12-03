@@ -1,0 +1,84 @@
+#!/bin/sh
+# Checks the package: formatting and lint rules (swift-format and SwiftLint), the build and the tests on macOS, and
+# the build and the tests for iOS in a simulator.
+#
+# Usage: scripts/check [macos]
+#   macos   check on macOS only (no Xcode needed)
+#
+# The iOS checks need Xcode as the active developer directory. They run on the first available iPhone simulator,
+# or on the one in the environment variable IOS_SIMULATOR (a name or an identifier).
+#
+# The steps:
+#   1. formatting and lint            the Swift files against the rules in .swift-format
+#      SwiftLint                      the Swift sources against the rules in .swiftlint.yml
+#   2. build and tests on macOS       with the Swift package manager, against the macOS slice of the XCFramework
+#   3. build for iOS devices          with Xcode, against the device slice; nothing is run
+#   4. tests in the iOS simulator     with Xcode, against the simulator slice
+# The XCFramework is the one in the committed zip. This script does not build or verify it; that is what
+# scripts/build-framework and scripts/verify-framework do.
+
+# -e: stop at the first command that fails. -u: using a variable that is not set is an error.
+set -eu
+
+# Every relative path below is relative to the root of the repository, wherever the script is called from.
+cd "$(dirname "$0")/.."
+
+# Step 1. "lint" only reports and changes no file; --strict makes every finding an error.
+echo "== formatting and lint"
+swift format lint --strict --recursive --parallel Package.swift Sources Tests
+
+# SwiftLint's rules for the Swift sources, from .swiftlint.yml; only errors fail. The plugin asks for write access to
+# the package directory because its --fix option corrects files; this call only reads them.
+echo "== SwiftLint"
+swift package plugin --allow-writing-to-package-directory swiftlint
+
+# Step 2. The tests include the conformance tests that the package of the crypto interface provides for its
+# implementations.
+echo "== build and tests on macOS"
+swift build
+swift test
+
+# With the argument "macos" the check ends here.
+if [ "${1:-}" = "macos" ]; then
+    exit 0
+fi
+
+# The xcodebuild command also exists when only the command line tools are installed, but then it fails.
+if ! xcodebuild -version >/dev/null 2>&1; then
+    echo "error: the iOS checks need Xcode as the active developer directory (or run: scripts/check macos)" >&2
+    exit 1
+fi
+
+# Xcode keeps its build products and resolved packages inside the package's build directory, so that no state from
+# another build of the package (for example one with package mirrors) is used.
+derived_data=".build/xcode"
+
+# Xcode names the scheme of a package with several products "<package>-Package", otherwise after the product.
+# xcodebuild -list prints the schemes below a line "Schemes:"; the sed commands keep the names below that line.
+# The scheme that ends in "-Package" is taken if there is one, otherwise the first.
+schemes="$(xcodebuild -list | sed -n '/^ *Schemes:/,$p' | sed '1d;s/^ *//;/^$/d')"
+scheme="$(echo "$schemes" | grep -e '-Package$' | head -n 1 || true)"
+scheme="${scheme:-$(echo "$schemes" | head -n 1)}"
+
+# The simulator for the tests: the one named in IOS_SIMULATOR, otherwise the identifier of the first available iPhone
+# in the list of simctl.
+simulator="${IOS_SIMULATOR:-$(xcrun simctl list devices available | sed -n 's/^ *\(iPhone[^(]*\) (\([0-9A-F-]*\)).*/\2/p' | head -n 1)}"
+
+if [ -z "$simulator" ]; then
+    echo "error: no available iPhone simulator; install an iOS simulator runtime in Xcode" >&2
+    exit 1
+fi
+
+# Step 3. A build for a real device without running anything: it shows that the package compiles and links against
+# the device slice. "generic/platform=iOS" stands for any iOS device, so none has to be connected.
+echo "== build for iOS devices"
+xcodebuild build -quiet -derivedDataPath "$derived_data" -scheme "$scheme" -destination "generic/platform=iOS"
+
+# Step 4. The same tests as in step 2, in the simulator. A value with four hyphens is an identifier (a UUID);
+# anything else is taken as the name of a simulator.
+echo "== tests in the iOS simulator $simulator"
+case "$simulator" in
+    *-*-*-*-*) destination="platform=iOS Simulator,id=$simulator" ;;
+    *) destination="platform=iOS Simulator,name=$simulator" ;;
+esac
+xcodebuild test -quiet -derivedDataPath "$derived_data" -scheme "$scheme" -destination "$destination"
